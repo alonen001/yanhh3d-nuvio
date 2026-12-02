@@ -1,7 +1,7 @@
 const DISCOVERY_URL = 'https://bit.ly/hh3d';
 const FALLBACK_ORIGIN = 'https://hoathinh3d.pw';
 const ORIGIN_MIRRORS = ['https://hoathinh3d.pw', 'https://hoathinh3d.de', 'https://hoathinh3d.you'];
-const BUILD_VERSION = '2026-12-02-yan-rpt2b';
+const BUILD_VERSION = '2026-12-02-yan-rpt2c';
 const HHTQ_ORIGIN = 'https://hhhtq.team';
 const ORIGIN_TTL_MS = 6 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -900,12 +900,19 @@ async function resolveYanPlaylist(value, resolverOrigin) {
   } else {
     // streamrpt2 player page: <div id="player" data-stream="{playerUrl}/stream" ...>
     const stream = html.match(/\bdata-stream=["']([^"']+)["']/i)?.[1];
-    if (!stream) throw new Error('YanHH3D player data not found');
-    const streamUrl = new URL(stream, playerUrl);
-    if (streamUrl.origin !== playerUrl.origin || streamUrl.pathname !== `${playerUrl.pathname}/stream`) {
-      throw new Error('Invalid YanHH3D stream URL');
+    if (stream) {
+      const streamUrl = new URL(stream, playerUrl);
+      if (streamUrl.origin !== playerUrl.origin || streamUrl.pathname !== `${playerUrl.pathname}/stream`) {
+        throw new Error('Invalid YanHH3D stream URL');
+      }
+      playlistUrl = streamUrl;
+    } else if (playerUrl.hostname === 'streamrpt2.site' || playerUrl.hostname.endsWith('.streamrpt2.site')) {
+      // Some streamrpt2 backends serve a degraded player page with no data-stream;
+      // the playlist URL is deterministic: {playerUrl}/stream.
+      playlistUrl = new URL(`${playerUrl.pathname}/stream`, playerUrl.origin);
+    } else {
+      throw new Error('YanHH3D player data not found');
     }
-    playlistUrl = streamUrl;
   }
   const playlistResponse = await timedFetch(playlistUrl, {
     headers: { 'User-Agent': UA, Referer: playerUrl.href, Origin: playerUrl.origin, Accept: '*/*' },
