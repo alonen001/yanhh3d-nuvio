@@ -1,7 +1,7 @@
 const DISCOVERY_URL = 'https://bit.ly/hh3d';
 const FALLBACK_ORIGIN = 'https://hoathinh3d.pw';
 const ORIGIN_MIRRORS = ['https://hoathinh3d.pw', 'https://hoathinh3d.de', 'https://hoathinh3d.you'];
-const BUILD_VERSION = '2026-12-02-yan-rpt2';
+const BUILD_VERSION = '2026-12-02-yan-rpt2b';
 const HHTQ_ORIGIN = 'https://hhhtq.team';
 const ORIGIN_TTL_MS = 6 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -892,10 +892,21 @@ async function resolveYanPlaylist(value, resolverOrigin) {
   if (!playerResponse.ok) throw new Error(`YanHH3D player HTTP ${playerResponse.status}`);
   const html = await playerResponse.text();
   const encoded = html.match(/\bdata-obf=["']([^"']+)["']/i)?.[1];
-  if (!encoded) throw new Error('YanHH3D player data not found');
-  let player;
-  try { player = JSON.parse(atob(encoded)); } catch (_) { throw new Error('YanHH3D player data is invalid'); }
-  const playlistUrl = validateYanPlaylistUrl(player?.pU, playerUrl);
+  let playlistUrl;
+  if (encoded) {
+    let player;
+    try { player = JSON.parse(atob(encoded)); } catch (_) { throw new Error('YanHH3D player data is invalid'); }
+    playlistUrl = validateYanPlaylistUrl(player?.pU, playerUrl);
+  } else {
+    // streamrpt2 player page: <div id="player" data-stream="{playerUrl}/stream" ...>
+    const stream = html.match(/\bdata-stream=["']([^"']+)["']/i)?.[1];
+    if (!stream) throw new Error('YanHH3D player data not found');
+    const streamUrl = new URL(stream, playerUrl);
+    if (streamUrl.origin !== playerUrl.origin || streamUrl.pathname !== `${playerUrl.pathname}/stream`) {
+      throw new Error('Invalid YanHH3D stream URL');
+    }
+    playlistUrl = streamUrl;
+  }
   const playlistResponse = await timedFetch(playlistUrl, {
     headers: { 'User-Agent': UA, Referer: playerUrl.href, Origin: playerUrl.origin, Accept: '*/*' },
   });
