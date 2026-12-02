@@ -5,7 +5,7 @@ function hostAllowed(value,kind){
   try{
     const u=new URL(value),h=u.hostname.toLowerCase();
     if(u.protocol!=='https:')return false;
-    if(kind==='player')return h==='rptcdn.site'||h.endsWith('.rptcdn.site')||h==='streamrpt.xyz'||h.endsWith('.streamrpt.xyz')||h==='streamrpt1.site'||h.endsWith('.streamrpt1.site');
+    if(kind==='player')return h==='rptcdn.site'||h.endsWith('.rptcdn.site')||h==='streamrpt.xyz'||h.endsWith('.streamrpt.xyz')||h==='streamrpt1.site'||h.endsWith('.streamrpt1.site')||h==='streamrpt2.site'||h.endsWith('.streamrpt2.site');
     return h==='m.defifa.com'||h.endsWith('.defifa.com');
   }catch(_){return false}
 }
