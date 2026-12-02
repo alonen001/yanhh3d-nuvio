@@ -6,7 +6,7 @@ function hostAllowed(value,kind){
     const u=new URL(value),h=u.hostname.toLowerCase();
     if(u.protocol!=='https:')return false;
     if(kind==='player')return h==='rptcdn.site'||h.endsWith('.rptcdn.site')||h==='streamrpt.xyz'||h.endsWith('.streamrpt.xyz')||h==='streamrpt1.site'||h.endsWith('.streamrpt1.site')||h==='streamrpt2.site'||h.endsWith('.streamrpt2.site');
-    return h==='m.defifa.com'||h.endsWith('.defifa.com');
+    return h==='m.defifa.com'||h.endsWith('.defifa.com')||/^sf\d+-ads-format-sign\.tiktokcdn\.com$/i.test(h)||/^p\d{1,3}-ad-site-sign-sg\.tiktokcdn\.com$/i.test(h);
   }catch(_){return false}
 }
 
@@ -69,13 +69,42 @@ module.exports=async(req,res)=>{
     const player=await fetch(url,{headers:{'User-Agent':UA,'Referer':'https://yanhh3d.chat/','Cache-Control':'no-cache'},redirect:'follow'});
     if(!player.ok)return res.status(player.status).send('Player HTTP '+player.status);
     const html=await player.text();
+    const playerUrl=new URL(url);
+    const candidates=[];
     const match=html.match(/\bdata-obf=["']([^"']+)["']/i);
-    if(!match)throw Error('Player data not found');
-    const data=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));
-    if(!data.pU||!hostAllowed(data.pU,'player'))throw Error('Plain playlist not found');
-    const playlistResponse=await fetch(data.pU,{headers:{'User-Agent':UA,'Referer':url,'Origin':new URL(url).origin,'Cache-Control':'no-cache'},redirect:'follow'});
-    if(!playlistResponse.ok)return res.status(playlistResponse.status).send('Playlist HTTP '+playlistResponse.status);
-    const playlist=(await playlistResponse.text()).split(/\r?\n/).map(line=>{
+    if(match){
+      const data=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));
+      if(!data.pU||!hostAllowed(data.pU,'player'))throw Error('Plain playlist not found');
+      candidates.push(data.pU);
+    }
+    const stream=html.match(/\bdata-stream=["']([^"']+)["']/i)?.[1];
+    if(stream){
+      const streamUrl=new URL(stream,url);
+      if(streamUrl.origin!==playerUrl.origin||streamUrl.pathname!==playerUrl.pathname+'/stream')throw Error('Invalid stream URL');
+      candidates.push(streamUrl.href);
+    }
+    const streamUrl2=html.match(/\bdata-stream-url=["']([^"']+)["']/i)?.[1];
+    if(streamUrl2){
+      const u=new URL(streamUrl2,url);
+      if(u.origin!==playerUrl.origin||!/^\/stream\/m3u8\/[a-f0-9-]{36}\.m3u8$/i.test(u.pathname))throw Error('Invalid stream URL');
+      candidates.push(u.href);
+    }
+    if(/streamrpt2\.site$/i.test(playerUrl.hostname)){
+      candidates.push(playerUrl.origin+playerUrl.pathname+'/stream');
+      const uuid=playerUrl.pathname.match(/([a-f0-9-]{36})\.m3u8$/i)?.[1];
+      if(uuid)candidates.push(playerUrl.origin+'/stream/m3u8/'+uuid+'.m3u8');
+    }
+    if(!candidates.length)throw Error('Player data not found');
+    let playlistText='',lastStatus=502;
+    for(const playlistUrl of candidates){
+      const playlistResponse=await fetch(playlistUrl,{headers:{'User-Agent':UA,'Referer':url,'Origin':playerUrl.origin,'Cache-Control':'no-cache'},redirect:'follow'});
+      if(!playlistResponse.ok){lastStatus=playlistResponse.status;continue}
+      const text=await playlistResponse.text();
+      if(!text.trimStart().startsWith('#EXTM3U'))continue;
+      playlistText=text;break;
+    }
+    if(!playlistText)return res.status(lastStatus).send('Playlist HTTP '+lastStatus);
+    const playlist=playlistText.split(/\r?\n/).map(line=>{
       const value=line.trim();
       return hostAllowed(value,'segment')?endpoint(req,value):line;
     }).join('\n');

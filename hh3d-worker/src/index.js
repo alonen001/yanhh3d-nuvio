@@ -1,7 +1,7 @@
 const DISCOVERY_URL = 'https://bit.ly/hh3d';
 const FALLBACK_ORIGIN = 'https://hoathinh3d.pw';
 const ORIGIN_MIRRORS = ['https://hoathinh3d.pw', 'https://hoathinh3d.de', 'https://hoathinh3d.you'];
-const BUILD_VERSION = '2026-12-02-yan-rpt2c';
+const BUILD_VERSION = '2026-12-02-yan-rpt2d';
 const HHTQ_ORIGIN = 'https://hhhtq.team';
 const ORIGIN_TTL_MS = 6 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -13,6 +13,7 @@ const YAN_PLAYER_HOSTS = new Set(['rptcdn.site', 'streamrpt.xyz', 'streamrpt1.si
 const YAN_SITE_ORIGIN = 'https://yanhh3d.chat';
 const YAN_SEGMENT_HOSTS = new Set(['m.defifa.com']);
 const YAN_TIKTOK_SEGMENT_HOST = /^p\d{1,3}-ad-site-sign-sg\.tiktokcdn\.com$/i;
+const YAN_TIKTOK_ADS_SEGMENT_HOST = /^sf\d+-ads-format-sign\.tiktokcdn\.com$/i;
 
 let originCache = { value: FALLBACK_ORIGIN, expiresAt: Date.now() + 10 * 60 * 1000 };
 const postIdCache = new Map();
@@ -877,8 +878,12 @@ function validateYanSegmentUrl(value) {
     && /^\/ad-site-i18n-sg\/[a-z0-9]+~tplv-d5opwmad15-ttam-origin\.image$/i.test(url.pathname)
     && /^\d{8,12}$/.test(url.searchParams.get('x-expires') || '')
     && (url.searchParams.get('x-signature') || '').length >= 20;
+  const isTikTokAdsSegment = YAN_TIKTOK_ADS_SEGMENT_HOST.test(host)
+    && /^\/obj\/ad-site-i18n\/[a-f0-9]{32}$/i.test(url.pathname)
+    && /^\d{8,12}$/.test(url.searchParams.get('x-expires') || '')
+    && (url.searchParams.get('x-signature') || '').length >= 20;
 
-  if (url.pathname.length > 500 || (!isDefifaSegment && !isTikTokSegment)) {
+  if (url.pathname.length > 500 || (!isDefifaSegment && !isTikTokSegment && !isTikTokAdsSegment)) {
     throw new Error('Invalid YanHH3D segment path');
   }
   return url;
@@ -891,41 +896,59 @@ async function resolveYanPlaylist(value, resolverOrigin) {
   });
   if (!playerResponse.ok) throw new Error(`YanHH3D player HTTP ${playerResponse.status}`);
   const html = await playerResponse.text();
+  // Playlist URL candidates, in order. The player page carries it in one of
+  // three forms: data-obf (old rptcdn format, pU), data-stream (streamrpt2
+  // format A: {playerUrl}/stream), data-stream-url (streamrpt2 format B:
+  // direct /stream/m3u8/{uuid}.m3u8). Some streamrpt2 backends serve a
+  // degraded player page with no data at all, so the two deterministic
+  // derivations are tried last.
+  const candidates = [];
   const encoded = html.match(/\bdata-obf=["']([^"']+)["']/i)?.[1];
-  let playlistUrl;
   if (encoded) {
     let player;
     try { player = JSON.parse(atob(encoded)); } catch (_) { throw new Error('YanHH3D player data is invalid'); }
-    playlistUrl = validateYanPlaylistUrl(player?.pU, playerUrl);
-  } else {
-    // streamrpt2 player page: <div id="player" data-stream="{playerUrl}/stream" ...>
-    const stream = html.match(/\bdata-stream=["']([^"']+)["']/i)?.[1];
-    if (stream) {
-      const streamUrl = new URL(stream, playerUrl);
-      if (streamUrl.origin !== playerUrl.origin || streamUrl.pathname !== `${playerUrl.pathname}/stream`) {
-        throw new Error('Invalid YanHH3D stream URL');
-      }
-      playlistUrl = streamUrl;
-    } else if (playerUrl.hostname === 'streamrpt2.site' || playerUrl.hostname.endsWith('.streamrpt2.site')) {
-      // Some streamrpt2 backends serve a degraded player page with no data-stream;
-      // the playlist URL is deterministic: {playerUrl}/stream.
-      playlistUrl = new URL(`${playerUrl.pathname}/stream`, playerUrl.origin);
-    } else {
-      throw new Error('YanHH3D player data not found');
-    }
+    candidates.push(validateYanPlaylistUrl(player?.pU, playerUrl));
   }
-  const playlistResponse = await timedFetch(playlistUrl, {
-    headers: { 'User-Agent': UA, Referer: playerUrl.href, Origin: playerUrl.origin, Accept: '*/*' },
-  });
-  if (!playlistResponse.ok) throw new Error(`YanHH3D playlist HTTP ${playlistResponse.status}`);
-  const playlist = (await playlistResponse.text()).split(/\r?\n/).map(line => {
-    const value = line.trim();
-    if (!value || value.startsWith('#')) return line;
-    const segment = validateYanSegmentUrl(value);
-    return `${resolverOrigin}/yan/segment?url=${encodeURIComponent(segment.href)}`;
-  }).join('\n');
-  if (!playlist.trimStart().startsWith('#EXTM3U')) throw new Error('YanHH3D playlist is not HLS');
-  return playlist;
+  const stream = html.match(/\bdata-stream=["']([^"']+)["']/i)?.[1];
+  if (stream) {
+    const streamUrl = new URL(stream, playerUrl);
+    if (streamUrl.origin !== playerUrl.origin || streamUrl.pathname !== `${playerUrl.pathname}/stream`) {
+      throw new Error('Invalid YanHH3D stream URL');
+    }
+    candidates.push(streamUrl);
+  }
+  const streamUrl2 = html.match(/\bdata-stream-url=["']([^"']+)["']/i)?.[1];
+  if (streamUrl2) {
+    const u = new URL(streamUrl2, playerUrl);
+    if (u.origin !== playerUrl.origin || !/^\/stream\/m3u8\/[a-f0-9-]{36}\.m3u8$/i.test(u.pathname)) {
+      throw new Error('Invalid YanHH3D stream URL');
+    }
+    candidates.push(u);
+  }
+  if (playerUrl.hostname === 'streamrpt2.site' || playerUrl.hostname.endsWith('.streamrpt2.site')) {
+    candidates.push(new URL(`${playerUrl.pathname}/stream`, playerUrl.origin));
+    const uuid = playerUrl.pathname.match(/([a-f0-9-]{36})\.m3u8$/i)?.[1];
+    if (uuid) candidates.push(new URL(`/stream/m3u8/${uuid}.m3u8`, playerUrl.origin));
+  }
+  if (!candidates.length) throw new Error('YanHH3D player data not found');
+  let lastError;
+  for (const playlistUrl of candidates) {
+    try {
+      const playlistResponse = await timedFetch(playlistUrl, {
+        headers: { 'User-Agent': UA, Referer: playerUrl.href, Origin: playerUrl.origin, Accept: '*/*' },
+      });
+      if (!playlistResponse.ok) throw new Error(`YanHH3D playlist HTTP ${playlistResponse.status}`);
+      const text = await playlistResponse.text();
+      if (!text.trimStart().startsWith('#EXTM3U')) throw new Error('YanHH3D playlist is not HLS');
+      return text.split(/\r?\n/).map(line => {
+        const v = line.trim();
+        if (!v || v.startsWith('#')) return line;
+        const segment = validateYanSegmentUrl(v);
+        return `${resolverOrigin}/yan/segment?url=${encodeURIComponent(segment.href)}`;
+      }).join('\n');
+    } catch (e) { lastError = e; }
+  }
+  throw lastError || new Error('YanHH3D player data not found');
 }
 
 async function proxyYanSegment(request) {
