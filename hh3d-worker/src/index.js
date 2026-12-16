@@ -1,7 +1,7 @@
 const DISCOVERY_URL = 'https://bit.ly/hh3d';
 const FALLBACK_ORIGIN = 'https://hoathinh3d.pw';
 const ORIGIN_MIRRORS = ['https://hoathinh3d.pw', 'https://hoathinh3d.de', 'https://hoathinh3d.you'];
-const BUILD_VERSION = '2026-12-02-yan-rpt2d';
+const BUILD_VERSION = '2026-12-16-atvn1';
 const HHTQ_ORIGIN = 'https://hhhtq.team';
 const ORIGIN_TTL_MS = 6 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -1007,6 +1007,173 @@ export async function resolvePlaylist(slugValue, episodeValue, resolverOrigin = 
   throw lastError || new Error('Không lấy được nguồn HH3D');
 }
 
+
+// ---- AnimeTVN (Hydrax/Abyss) MP4 segment proxy ----
+const ATVN_SEGMENT_SIZE = 2097152;
+const atvnSourceCache = new Map();
+
+function md5Hex(input) {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  const S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  const K = [];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+  const origLen = bytes.length;
+  const paddedLen = (((origLen + 9 + 63) >> 6) << 6);
+  const msg = new Uint8Array(paddedLen);
+  msg.set(bytes);
+  msg[origLen] = 0x80;
+  const view = new DataView(msg.buffer);
+  view.setUint32(paddedLen - 8, (origLen << 3) >>> 0, true);
+  view.setUint32(paddedLen - 4, Math.floor(origLen / 536870912), true);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) | 0;
+  for (let off = 0; off < paddedLen; off += 64) {
+    const M = [];
+    for (let i = 0; i < 16; i++) M[i] = view.getInt32(off + i * 4, true);
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+      F = (F + A + K[i] + M[g]) | 0;
+      A = D; D = C; C = B;
+      B = (B + rotl(F, S[i])) | 0;
+    }
+    a0 = (a0 + A) | 0; b0 = (b0 + B) | 0; c0 = (c0 + C) | 0; d0 = (d0 + D) | 0;
+  }
+  return [a0, b0, c0, d0].map((word) => {
+    let hex = '';
+    for (let i = 0; i < 4; i++) hex += ((word >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+    return hex;
+  }).join('');
+}
+
+async function aesCtr(keyHex, dataBytes) {
+  const keyBytes = new TextEncoder().encode(keyHex);
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CTR' }, false, ['encrypt', 'decrypt']);
+  const out = await crypto.subtle.encrypt(
+    { name: 'AES-CTR', counter: keyBytes.slice(0, 16), length: 128 }, key, dataBytes);
+  return new Uint8Array(out);
+}
+
+async function atvnSources(slug) {
+  const cached = atvnSourceCache.get(slug);
+  if (cached && Date.now() - cached.time < 60 * 60 * 1000) return cached.info;
+  const response = await timedFetch(`https://playhydrax.com/?v=${encodeURIComponent(slug)}`, {
+    headers: { 'User-Agent': UA, Referer: 'https://animetvn.gay/' },
+  });
+  if (!response.ok) throw new Error(`Hydrax embed HTTP ${response.status}`);
+  const html = await response.text();
+  const match = html.match(/const datas = "([^"]+)"/);
+  if (!match) throw new Error('Không tìm thấy datas Hydrax');
+  const datas = JSON.parse(atob(match[1]).split('').map((c) => String.fromCharCode(c.charCodeAt(0))).join(''));
+  const keyHex = md5Hex(`${datas.user_id}:${datas.slug}:${datas.md5_id}`);
+  const cipherBytes = Uint8Array.from(datas.media, (c) => c.charCodeAt(0) & 0xff);
+  const plain = await aesCtr(keyHex, cipherBytes);
+  const media = JSON.parse(new TextDecoder().decode(plain));
+  const sources = (media?.mp4?.sources || []).filter((s) => s && s.size && s.sub && s.res_id);
+  if (!sources.length) throw new Error('Hydrax không có nguồn MP4');
+  const domains = media?.mp4?.domains || [];
+  for (const source of sources) {
+    const domain = domains.find((d) => typeof d === 'string' && d.startsWith(`${source.sub}.`));
+    source.host = domain || `${source.sub}.sssrr.org`;
+    if (!/^[a-z0-9-]+\.[a-z0-9-]+\.[a-z]{2,}$/i.test(source.host)) throw new Error('Hydrax host không hợp lệ');
+  }
+  const info = { md5Id: datas.md5_id, sources };
+  atvnSourceCache.set(slug, { time: Date.now(), info });
+  return info;
+}
+
+async function atvnSegmentToken(md5Id, source, index) {
+  const sizeDigits = Uint8Array.from(String(source.size), (c) => c.charCodeAt(0) - 48);
+  const keyHex = md5Hex(sizeDigits);
+  const path = `/mp4/${md5Id}/${source.res_id}/${source.size}/${ATVN_SEGMENT_SIZE}/${index}`;
+  const encrypted = await aesCtr(keyHex, new TextEncoder().encode(path));
+  const first = btoa(String.fromCharCode(...encrypted)).replace(/=/g, '');
+  return btoa(first).replace(/=/g, '');
+}
+
+async function atvnFetchSegment(info, source, index) {
+  const token = await atvnSegmentToken(info.md5Id, source, index);
+  const url = `https://${source.host}/sora/${source.size}/${token}`;
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await timedFetch(url, {
+        headers: { 'User-Agent': UA, Referer: 'https://abysscdn.com/' },
+      }, 60000);
+      if (!response.ok) throw new Error(`Segment HTTP ${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
+    } catch (error) { lastError = error; }
+  }
+  throw lastError || new Error('Không tải được segment AnimeTVN');
+}
+
+async function atvnPlay(request, url) {
+  const slug = String(url.searchParams.get('v') || '');
+  if (!/^[A-Za-z0-9_-]{6,24}$/.test(slug)) throw new Error('Invalid AnimeTVN slug');
+  const quality = String(url.searchParams.get('q') || '');
+  const info = await atvnSources(slug);
+  const sorted = [...info.sources].sort((a, b) =>
+    (parseInt(b.label, 10) || 0) - (parseInt(a.label, 10) || 0));
+  const source = sorted.find((s) => s.label === quality) || sorted[0];
+  const total = source.size;
+  let start = 0, end = total - 1, partial = false;
+  const range = request.headers.get('Range');
+  const rangeMatch = range && range.match(/^bytes=(\d*)-(\d*)$/);
+  if (rangeMatch && (rangeMatch[1] || rangeMatch[2])) {
+    partial = true;
+    if (!rangeMatch[1]) {
+      const suffix = Number.parseInt(rangeMatch[2], 10);
+      start = Math.max(0, total - suffix);
+    } else {
+      start = Number.parseInt(rangeMatch[1], 10);
+      if (rangeMatch[2]) end = Math.min(total - 1, Number.parseInt(rangeMatch[2], 10));
+    }
+    if (start > end || start >= total) {
+      return new Response(null, { status: 416, headers: corsHeaders({
+        'Content-Range': `bytes */${total}`, 'Accept-Ranges': 'bytes',
+      }) });
+    }
+  }
+  const headers = corsHeaders({
+    'Content-Type': 'video/mp4',
+    'Accept-Ranges': 'bytes',
+    'Content-Length': String(end - start + 1),
+    'Cache-Control': 'no-store',
+    'X-ATVN-Quality': source.label || '',
+    'X-ATVN-Version': BUILD_VERSION,
+    ...(partial ? { 'Content-Range': `bytes ${start}-${end}/${total}` } : {}),
+  });
+  if (request.method === 'HEAD') return new Response(null, { status: partial ? 206 : 200, headers });
+  let position = start;
+  let segmentIndex = Math.floor(start / ATVN_SEGMENT_SIZE);
+  let segmentPromise = atvnFetchSegment(info, source, segmentIndex);
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        if (position > end) { controller.close(); return; }
+        const segment = await segmentPromise;
+        const segStart = segmentIndex * ATVN_SEGMENT_SIZE;
+        const from = position - segStart;
+        const to = Math.min(segment.length, end - segStart + 1);
+        if (from >= to) throw new Error('Segment AnimeTVN ngắn bất thường');
+        controller.enqueue(segment.subarray(from, to));
+        position = segStart + to;
+        if (position <= end) {
+          segmentIndex += 1;
+          segmentPromise = atvnFetchSegment(info, source, segmentIndex);
+        }
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+  });
+  return new Response(stream, { status: partial ? 206 : 200, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() });
@@ -1216,6 +1383,16 @@ export default {
         const message = error instanceof Error ? error.message : String(error);
         const status = /Invalid/.test(message) ? 400 : 502;
         return json({ error: message }, status, { 'Cache-Control': 'no-store' });
+      }
+    }
+    if (url.pathname === '/atvn/play' && (request.method === 'GET' || request.method === 'HEAD')) {
+      try {
+        return await atvnPlay(request, url);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return json({ error: message }, /Invalid/.test(message) ? 400 : 502, {
+          'Cache-Control': 'no-store',
+        });
       }
     }
     if (url.pathname !== '/resolve' || request.method !== 'GET') {
