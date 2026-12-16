@@ -26,7 +26,7 @@ const catalogManifest=[
   {type:'series',id:'animetvn-latest',name:'Anime Nhật • Mới cập nhật',extra:[{name:'search',isRequired:false},{name:'skip',isRequired:false}]},
   ...Object.values(VSMOV_CATALOGS).map(c=>({type:c.type,id:c.id,name:c.name,extra:[{name:'skip',isRequired:false}]}))
 ];
-const manifest={id:'community.yanhhh3d.direct',version:'3.8.1',name:'YanHH3D + Anime + Phim',description:'YanHH3D, AnimeTVN, HH3D, HHTQ và danh mục phim theo quốc gia',logo:BASE+'/favicon.ico',resources:['catalog',{name:'meta',types:['series'],idPrefixes:['yanhh3d:','animehay:','animetvn:','hh3d:','hhtq:']},{name:'stream',types:['series'],idPrefixes:['yanhh3d:','animehay:','animetvn:','hh3d:','hhtq:']}],types:['series','movie'],catalogs:catalogManifest,behaviorHints:{configurable:false}};
+const manifest={id:'community.yanhhh3d.direct',version:'3.8.2',name:'YanHH3D + Anime + Phim',description:'YanHH3D, AnimeTVN, HH3D, HHTQ và danh mục phim theo quốc gia',logo:BASE+'/favicon.ico',resources:['catalog',{name:'meta',types:['series'],idPrefixes:['yanhh3d:','animehay:','animetvn:','hh3d:','hhtq:']},{name:'stream',types:['series'],idPrefixes:['yanhh3d:','animehay:','animetvn:','hh3d:','hhtq:']}],types:['series','movie'],catalogs:catalogManifest,behaviorHints:{configurable:false}};
 const builder=new addonBuilder(manifest);
 function decode(s){return String(s||'').replace(/\\\//g,'/').replace(/\\u0026/gi,'&').replace(/\\u003d/gi,'=').replace(/&amp;/g,'&').replace(/&#39;|&apos;/gi,"'").replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>')}
 function clean(s){return decode(String(s||'').replace(/<script[\s\S]*?<\/script>/gi,' ').replace(/<style[\s\S]*?<\/style>/gi,' ').replace(/<[^>]+>/g,' ')).replace(/\s+/g,' ').trim()}
@@ -216,9 +216,7 @@ async function kkFindSlug(key,title){
   kkMatchCache.set(key,{time:Date.now(),slug});
   return slug;
 }
-async function kkStreams(key,ep){
-  const title=await atvnTitle(key),slug=await kkFindSlug(key,title);
-  if(!slug)return[];
+async function kkEpisodeStreams(slug,ep){
   const detail=await kkJson('/phim/'+encodeURIComponent(slug));
   const servers=Array.isArray(detail?.episodes)?detail.episodes:[];
   const vietsub=servers.filter(s=>/vietsub/i.test(s.server_name||'')&&!/lồng tiếng|thuyết minh/i.test(s.server_name||''));
@@ -233,6 +231,60 @@ async function kkStreams(key,ep){
     if(url&&/^https:\/\//i.test(url))out.push({name:'KKPhim',title:'KKPhim • '+quality+' • Vietsub',url,quality,behaviorHints:{notWebReady:true}});
   }
   return out;
+}
+async function kkStreams(key,ep){
+  const title=await atvnTitle(key),slug=await kkFindSlug(key,title);
+  if(!slug)return[];
+  return kkEpisodeStreams(slug,ep);
+}
+function kkTitleParts(name){
+  const norm=matchTitle(String(name||'').replace(/\[[^\]]*\]/g,' '));
+  const m=norm.match(/(?:^|-)(?:phan|season|ss)-?(\d+)(?:-\d+)?(?=-|$)/);
+  const part=m?+m[1]:null;
+  let base=m?norm.slice(0,m.index)+'-'+norm.slice(m.index+m[0].length):norm;
+  base=base.replace(/-+/g,'-').replace(/^-|-$/g,'').replace(/-(?:19|20)\d\d$/,'');
+  return{base,part};
+}
+function kkPartOk(yanPart,candPart){
+  if(yanPart==null)return candPart==null;
+  if(yanPart===1)return candPart===1||candPart==null;
+  return candPart===yanPart;
+}
+async function kkFindSlugYan(metaId,title){
+  const key='yan:'+metaId,cached=kkMatchCache.get(key);
+  if(cached&&Date.now()-cached.time<DOMAIN_CACHE_MS)return cached.slug;
+  let slug=null;
+  const query=clean(title).replace(/\[[^\]]*\]/g,' ').replace(/\b(?:Phần|Season)\s*\d+(?:\s*-\s*\d+)?/gi,' ').replace(/\s+/g,' ').trim()||title;
+  const data=await kkJson('/v1/api/tim-kiem?keyword='+encodeURIComponent(query)+'&limit=20');
+  const items=(data?.data?.items||[]).filter(x=>x&&x.type==='hoathinh'&&x.slug);
+  const yan=kkTitleParts(title);
+  const evaluated=items.map(x=>{
+    const names=[x.name,x.origin_name,...(Array.isArray(x.alternative_names)?x.alternative_names:[])].filter(Boolean);
+    let exact=false,score=0;
+    for(const n of names){
+      const c=kkTitleParts(n);
+      if(!kkPartOk(yan.part,c.part))continue;
+      if(c.base===yan.base)exact=true;
+      score=Math.max(score,titleScore(yan.base,c.base));
+    }
+    return{x,exact,score};
+  });
+  const exact=evaluated.filter(e=>e.exact);
+  if(exact.length===1)slug=exact[0].x.slug;
+  else if(!exact.length){
+    const scored=evaluated.filter(e=>e.score>0).sort((a,b)=>b.score-a.score);
+    if(scored.length&&scored[0].score>=0.9&&(!scored[1]||scored[1].score<scored[0].score-0.05))slug=scored[0].x.slug;
+  }
+  kkMatchCache.set(key,{time:Date.now(),slug});
+  return slug;
+}
+async function yanKkStreams(metaId,ep){
+  const cachedTitle=yanTitleCache.get(metaId);
+  const title=cachedTitle&&Date.now()-cachedTitle.time<DOMAIN_CACHE_MS?cachedTitle.title:parseTitle(await yanGet(detailUrl(metaId)),metaId.replace(/^yanhh3d:/,'').replace(/-/g,' '));
+  yanTitleCache.set(metaId,{time:Date.now(),title});
+  const slug=await kkFindSlugYan(metaId,title);
+  if(!slug)return[];
+  return kkEpisodeStreams(slug,+ep);
 }
 builder.defineCatalogHandler(async a=>{
   const c=Object.values(CATALOGS).find(x=>x.id===a.id);
@@ -270,5 +322,5 @@ async function sourcesForSlug(slug,ep){const results=await Promise.allSettled([e
 async function resolveLegacySlug(slug){const h=await yanGet('/?s='+encodeURIComponent(slug.replace(/-/g,' ')),null,45000),wanted=new Set(slug.split('-')),candidates=[];for(const a of anchors(h)){try{const u=new URL(a.href),parts=u.pathname.split('/').filter(Boolean);if(!/^yanhh3d\./i.test(u.hostname)||parts.length!==1)continue;const candidate=parts[0],label=slugify(attr(a.tag,'title')||a.text||candidate),tokens=new Set((label+'-'+candidate).split('-')),matches=[...wanted].filter(x=>tokens.has(x)).length,score=matches/Math.max(1,wanted.size);if(score>=0.5)candidates.push({slug:candidate,score})}catch(_){}}candidates.sort((a,b)=>b.score-a.score);return candidates[0]?.slug||null}
 async function legacyStreams(id,ep){const metaId=String(id).split(':1:')[0],slug=detailUrl(metaId).split('/').filter(Boolean).at(-1),resolvedAttempt=(async()=>{const resolved=await resolveLegacySlug(slug);if(!resolved||resolved===slug)throw Error('No alternate legacy slug');console.log('[direct-stream] resolved slug',{slug,resolved});return sourcesForSlug(resolved,ep)})(),sources=await Promise.any([sourcesForSlug(slug,ep),resolvedAttempt]);sources.sort((a,b)=>(/1080/i.test(a.label)?0:1)-(/1080/i.test(b.label)?0:1)||(a.edition==='Thuyết minh'?0:1)-(b.edition==='Thuyết minh'?0:1)||(/-$/.test(a.label)?1:0)-(/-$/.test(b.label)?1:0));return sources.flatMap(source=>{const worker=/1080/i.test(source.label),title=source.label.replace(/-$/,' dự phòng')+' • '+source.edition,quality=/4K/i.test(source.label)?'4K':'1080p',base={name:worker?'YanHH3D Worker':'YanHH3D Worker 4K',title,quality,behaviorHints:{notWebReady:true}},workerUrl=HH3D_RESOLVER+'/yan/resolve?url='+encodeURIComponent(source.url);if(!/^\/o1\//i.test(new URL(source.url).pathname))return[{...base,url:workerUrl}];return[{...base,url:workerUrl},{...base,title:title+' • dự phòng',url:ADDON+'/api/legacy?url='+encodeURIComponent(source.url)}]})}
 async function animeStreams(url){const page=await animeGet(url),server=(page.match(/["']AHS["']\s*:\s*["']([^"']+)["']/i)||[])[1];if(!server)throw Error('No AnimeHay AHS server');const embed=await get(server,url,45000),m3u8=(embed.match(/\bM3U8_URL\s*=\s*["']([^"']+)["']/i)||[])[1];if(!m3u8)throw Error('No AnimeHay HLS URL');return[{name:'AnimeHay',title:'AnimeHay • tự động tới 1080p',url:decode(m3u8),quality:'1080p',behaviorHints:{notWebReady:true,proxyHeaders:{request:{Referer:server}}}}]}
-builder.defineStreamHandler(async a=>{if(String(a.id).startsWith('hhtq:')){const match=String(a.id).match(/^hhtq:(\d+):1:(\d+)$/);if(!match)return{streams:[]};return{streams:[{name:'HHTQ Direct',title:'HHTQ • 1080p • Vietsub',url:HH3D_RESOLVER+'/hhtq/resolve?id='+encodeURIComponent(match[1])+'&ep='+match[2],quality:'1080p',behaviorHints:{notWebReady:true}}],cacheMaxAge:0}}if(String(a.id).startsWith('hh3d:')){const match=String(a.id).match(/^hh3d:([^:]+):1:(\d+)$/);if(!match)return{streams:[]};return{streams:[{name:'HH3D Direct',title:'HH3D • 1080p • Vietsub',url:HH3D_RESOLVER+'/resolve?slug='+encodeURIComponent(match[1])+'&ep='+match[2],quality:'1080p',behaviorHints:{notWebReady:true}}],cacheMaxAge:0}}const u=epUrl(a.id);if(!u)return{streams:[]};if(String(a.id).startsWith('animetvn:')){const m=String(a.id).match(/^animetvn:([^:]+):1:(\d+):/),kk=m?Promise.race([kkStreams(m[1],+m[2]).catch(e=>{console.error('[kkphim]',e.message);return[]}),new Promise(res=>setTimeout(()=>res([]),9000))]):Promise.resolve([]),results=await Promise.allSettled([atvnStreams(u),kk]),atvn=results[0].status==='fulfilled'?results[0].value:[],kkS=results[1].status==='fulfilled'?results[1].value:[];if(results[0].status==='rejected')console.error('[atvn-stream]',results[0].reason?.message);const streams=[...atvn,...kkS];return{streams,cacheMaxAge:kkS.length?0:3600}}if(String(a.id).startsWith('animehay:')){try{return{streams:await animeStreams(u),cacheMaxAge:3600}}catch(e){console.error('[anime-stream]',e.message);return{streams:[],cacheMaxAge:0}}}const ep=(u.match(/\/tap-(\d+)/i)||[])[1];if(!ep)return{streams:[]};const metaId=String(a.id).split(':1:')[0],results=await Promise.allSettled([animeAlternates(metaId,ep),legacyStreams(a.id,ep)]),anime=results[0].status==='fulfilled'?results[0].value:[],yan=results[1].status==='fulfilled'?results[1].value:[],yan1080=yan.filter(stream=>stream.name==='YanHH3D Worker'),yan4k=yan.filter(stream=>stream.name!=='YanHH3D Worker');if(results[0].status==='rejected')console.error('[anime-alternate]',results[0].reason?.message);if(results[1].status==='rejected')console.error('[direct-stream]',results[1].reason?.message);return{streams:[...yan1080,...anime,...yan4k],cacheMaxAge:0}});
+builder.defineStreamHandler(async a=>{if(String(a.id).startsWith('hhtq:')){const match=String(a.id).match(/^hhtq:(\d+):1:(\d+)$/);if(!match)return{streams:[]};return{streams:[{name:'HHTQ Direct',title:'HHTQ • 1080p • Vietsub',url:HH3D_RESOLVER+'/hhtq/resolve?id='+encodeURIComponent(match[1])+'&ep='+match[2],quality:'1080p',behaviorHints:{notWebReady:true}}],cacheMaxAge:0}}if(String(a.id).startsWith('hh3d:')){const match=String(a.id).match(/^hh3d:([^:]+):1:(\d+)$/);if(!match)return{streams:[]};return{streams:[{name:'HH3D Direct',title:'HH3D • 1080p • Vietsub',url:HH3D_RESOLVER+'/resolve?slug='+encodeURIComponent(match[1])+'&ep='+match[2],quality:'1080p',behaviorHints:{notWebReady:true}}],cacheMaxAge:0}}const u=epUrl(a.id);if(!u)return{streams:[]};if(String(a.id).startsWith('animetvn:')){const m=String(a.id).match(/^animetvn:([^:]+):1:(\d+):/),kk=m?Promise.race([kkStreams(m[1],+m[2]).catch(e=>{console.error('[kkphim]',e.message);return[]}),new Promise(res=>setTimeout(()=>res([]),9000))]):Promise.resolve([]),results=await Promise.allSettled([atvnStreams(u),kk]),atvn=results[0].status==='fulfilled'?results[0].value:[],kkS=results[1].status==='fulfilled'?results[1].value:[];if(results[0].status==='rejected')console.error('[atvn-stream]',results[0].reason?.message);const streams=[...atvn,...kkS];return{streams,cacheMaxAge:kkS.length?0:3600}}if(String(a.id).startsWith('animehay:')){try{return{streams:await animeStreams(u),cacheMaxAge:3600}}catch(e){console.error('[anime-stream]',e.message);return{streams:[],cacheMaxAge:0}}}const ep=(u.match(/\/tap-(\d+)/i)||[])[1];if(!ep)return{streams:[]};const metaId=String(a.id).split(':1:')[0],kk=Promise.race([yanKkStreams(metaId,ep).catch(e=>{console.error('[kkphim-yan]',e.message);return[]}),new Promise(res=>setTimeout(()=>res([]),9000))]),results=await Promise.allSettled([animeAlternates(metaId,ep),legacyStreams(a.id,ep),kk]),anime=results[0].status==='fulfilled'?results[0].value:[],yan=results[1].status==='fulfilled'?results[1].value:[],kkS=results[2].status==='fulfilled'?results[2].value:[],yan1080=yan.filter(stream=>stream.name==='YanHH3D Worker'),yan4k=yan.filter(stream=>stream.name!=='YanHH3D Worker');if(results[0].status==='rejected')console.error('[anime-alternate]',results[0].reason?.message);if(results[1].status==='rejected')console.error('[direct-stream]',results[1].reason?.message);return{streams:[...yan1080,...anime,...yan4k,...kkS],cacheMaxAge:0}});
 module.exports=builder.getInterface();
